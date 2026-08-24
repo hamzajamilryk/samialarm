@@ -1,156 +1,150 @@
-# Plan: XLSX Alarm Report Transformer
+# Plan: Alarm Report Web App
 
 ## Goal
-CLI tool that reads an input `.xlsx`, processes the first sheet only, and writes a new
-`.xlsx` with **three sheets**: `Alarm Details`, `Summary`, `Dashboard`.
+A client-side-only web app: a non-technical person opens a URL, drags in an input
+`.xlsx`, clicks a button, and downloads an output `.xlsx` with three sheets:
+`Alarm Details`, `Summary`, `Dashboard`. No install, no compiling, no server round-trip
+— all processing happens in the browser, so the input file never leaves their machine.
 
-## Dependencies
-- `exceljs` — read input workbook, write all three output sheets (styling, formulas,
-  and — critically — embedding chart images, which SheetJS/`xlsx` cannot do). Replaces
-  the previously-planned `xlsx` package for both read and write.
-- `chartjs-node-canvas` (+ its peer dep `chart.js`) — render the two bar charts to PNG
-  buffers off-screen, which are then embedded as images in the Dashboard sheet.
-- `canvas` (transitive, native dep of `chartjs-node-canvas`) — needs Cairo/Pango present
-  to build. On macOS: `brew install pixman cairo pango`. Flag this in the README as a
-  one-time setup step; if `npm install` fails on `canvas`, that's the reason.
+## Architecture
+- **Client-side only.** Reading, transforming, and writing the `.xlsx` all happen in
+  browser JS — no backend, no file upload to a server.
+- **Hosting:** static site on a free host (Vercel, Netlify, or Cloudflare Pages —
+  default to Vercel unless told otherwise). Free at this scale, no cold starts since
+  there's no server/functions involved, just static files.
+- **Libraries:** `exceljs` (read + write `.xlsx`, works in-browser) and `chart.js`
+  (renders bar charts straight to an in-page `<canvas>`, which is then exported as a PNG
+  and embedded into the Dashboard sheet). Using the browser's native canvas avoids the
+  native `canvas` npm package entirely — no build-tool/Cairo dependency at all.
+- **UI:** one simple page — file drop/select input, a "Process" button, a status area,
+  and a download link/button once done. No routing, no backend, minimal styling.
 
-**Decision (confirmed with user):** charts are rendered as static PNG images embedded in
-the sheet, not native/editable Excel chart objects — simpler and far more reliable than
-the available native-Excel-chart libraries for Node.
+### Future enhancement (not now)
+Native/editable Excel chart objects (instead of embedded PNG images) are possible later
+without an architecture change: an `.xlsx` is just a zip of XML files, and the chart
+image logic is isolated to the Dashboard-building code, so it can be swapped for
+hand-written chart XML (injected via JSZip, which ExcelJS already uses and which is
+browser-compatible) as a contained follow-up if ever needed.
 
-**Decision (confirmed with user):** the `Domain Wise Alarm Distribution` chart's
-Domain→count data is aggregated directly from `Alarm Details` inline while building the
-Dashboard sheet (not added to the `Summary` sheet layout).
+## Delivery approach: 3 verifiable phases
+Each phase produces one additional output sheet. We build, verify, and confirm each
+phase against a real sample file before starting the next — no phase begins until the
+previous one is approved.
 
 ---
 
-## Sheet 1: `Alarm Details`
+### Phase 1 — `Alarm Details` sheet
+Scope: basic web app shell (upload input, run processing, download output) producing a
+single-sheet output workbook.
 
-### Output columns (in order)
+Output columns (in order):
 1. `Alarm Source` — copied as-is
 2. `Domain` — copied as-is
 3. `Name` — copied as-is
 4. `Location Information` — copied as-is
-5. `Specific Problem` — calculated (see below)
+5. `Specific Problem` — calculated from `Location Information`
 6. `Last Occured(NT)` — copied as-is
-7. `Age` — calculated (see below)
+7. `Age` — calculated (`today - Last Occured(NT)`, whole days)
 8. `Remarks` — always empty
 
-### `Specific Problem`
-`Location Information` is a comma-separated list of `Key=Value` pairs, e.g.:
+**`Specific Problem` logic:** `Location Information` is a comma-separated list of
+`Key=Value` pairs, e.g.:
 ```
 Cabinet No.=0, Subrack No.=161, Slot No.=0, Port No.=Port 0(West), Sub Port No.=NULL, Board Type=MRRU, Specific Problem=Reception Power Too Low
 ```
-- Split on `,` then split each segment on the **first** `=` (values may theoretically
-  contain `=`; keys won't).
-- Trim whitespace from key and value.
-- Find the pair whose key (case-insensitive) is `Specific Problem`.
-- If found, output its value; if not found or `Location Information` is empty/missing,
-  output an empty string.
+Split on `,`, split each segment on the first `=`, trim whitespace, case-insensitively
+match the key `Specific Problem`. Empty string if not found or `Location Information` is
+empty/missing.
 
-### `Age`
-- `Last Occured(NT)` may come through as a JS `Date` (ExcelJS auto-converts real Excel
-  date cells) or as a date string (if the source cell is text).
-- Parse to a `Date`; if unparseable, leave `Age` empty and flag a warning (don't crash).
-- `Age = floor((today - lastOccurred) / (1000*60*60*24))`, using calendar-day truncation
-  (time-of-day component ignored/normalized) — whole days only.
-- "Current date" = the date the script is run.
+**`Age` logic:** parse `Last Occured(NT)` to a `Date` (ExcelJS auto-converts real Excel
+date cells; also handle date strings). `Age = floor((today - lastOccurred) / 86400000)`,
+whole calendar days. Blank/unparseable date → `Age` left blank, not an error.
 
-### Missing/renamed source columns
-- Look up input columns by header name (not position), matching the exact strings
-  `Alarm Source`, `Domain`, `Name`, `Location Information`, `Last Occured(NT)`.
-- If a required header is missing from the input sheet, fail fast with a clear error
-  listing the missing column(s), rather than silently producing blank output.
+**Column lookup:** by exact header name, not position. Missing required column → clear
+on-page error message (not a silent blank sheet).
+
+**Edge cases:** empty `Location Information`/missing key → empty `Specific Problem`;
+extra whitespace around `=`/`,`; blank `Last Occured(NT)` → blank `Age`; future-dated
+`Last Occured(NT)` → negative `Age` allowed, not clamped; zero data rows → header-only
+output sheet; missing header row on input's first sheet → clear error, no crash.
+
+**Verification:** run against a real sample input file, confirm the downloaded `.xlsx`
+opens correctly and every column matches expectations, including the edge cases above.
 
 ---
 
-## Sheet 2: `Summary`
+### Phase 2 — `Summary` sheet
+Scope: add the second output sheet, computed from the `Alarm Details` rows generated in
+Phase 1 (same in-memory data, not re-read from the output file).
 
-Table: **Overall Active Alarm Summary**, grouped from `Alarm Details` rows by `Name`.
+Table: **Overall Active Alarm Summary**, grouped by `Name`.
 
 | Column | Meaning |
 |---|---|
-| `Name` | unique alarm name (the `Name` column value) |
+| `Name` | unique alarm name |
 | `Alarm Count` | number of `Alarm Details` rows with this `Name` |
-| `Affected Sites Count` | count of **distinct** `Alarm Source` values among rows with this `Name` |
+| `Affected Sites Count` | count of distinct `Alarm Source` values among rows with this `Name` |
 
-- One row per unique `Name`; sort descending by `Alarm Count` (most frequent alarm first)
-  for readability.
-- Grouping/counting logic lives in a pure function (`buildSummary(alarmDetailsRows)`) so
-  it's unit-testable independent of the sheet-writing code, and so `Dashboard` can reuse
-  it without re-deriving from raw rows.
+- One row per unique `Name`, sorted descending by `Alarm Count`.
+- Grouping logic as a pure, independently testable function so Phase 3 can reuse it.
 
----
-
-## Sheet 3: `Dashboard`
-
-### Top summary tiles
-- **Total Active Alarms** — sum of `Summary.Alarm Count` across all rows (i.e. total row
-  count in `Alarm Details`, expressed via the Summary sheet as specified).
-- **Alarm Types** — count of rows in `Summary` (= number of distinct `Name` values).
-- **Affected Sites** — sum of `Summary.Affected Sites Count` across all rows.
-  ⚠️ Note: this sums per-alarm distinct-site counts; a site reporting more than one
-  alarm type is counted once per alarm type, not once overall. That's what "sum of
-  unique Effected Sites count in Summary Sheet" literally specifies, so it's implemented
-  as a straight column sum — flagging in case a true globally-unique site count across
-  all alarms was actually intended.
-- **Average Aging** — average of the `Age` column from `Alarm Details` (all rows, blank
-  ages excluded from the average), rounded to 1 decimal.
-
-### Chart 1: Top 10 Alarm Types (bar chart)
-- Data: top 10 rows of `Summary` sorted by `Alarm Count` descending.
-- X-axis: `Name`, Y-axis: `Alarm Count`.
-- Rendered via `chartjs-node-canvas` to PNG, embedded as an image on the Dashboard sheet.
-
-### Chart 2: Domain Wise Alarm Distribution (bar chart)
-- Data: `Alarm Details` rows grouped by `Domain`, counting occurrences per domain —
-  computed inline while building the Dashboard (not stored on `Summary`).
-- X-axis: `Domain`, Y-axis: alarm occurrence count.
-- Rendered the same way as Chart 1.
+**Verification:** confirm counts against the Phase-1 sheet by manual spot-check on the
+sample file (e.g. filter/count in Excel and compare).
 
 ---
 
-## Project structure
+### Phase 3 — `Dashboard` sheet
+Scope: add the third output sheet: summary tiles + two bar charts.
+
+**Top tiles:**
+- **Total Active Alarms** — sum of `Summary.Alarm Count`.
+- **Alarm Types** — row count of `Summary` (distinct `Name` count).
+- **Affected Sites** — sum of `Summary.Affected Sites Count`. (Note: this sums
+  per-alarm distinct-site counts, so a site reporting 2 different alarm types is counted
+  twice — that's the literal spec; flag if a single globally-deduplicated site count
+  across all alarms is actually wanted instead.)
+- **Average Aging** — average of `Alarm Details.Age` (blanks excluded), rounded to 1
+  decimal.
+
+**Chart 1 — Top 10 Alarm Types (bar):** top 10 `Summary` rows by `Alarm Count`
+descending; X = `Name`, Y = `Alarm Count`.
+
+**Chart 2 — Domain Wise Alarm Distribution (bar):** `Alarm Details` rows grouped by
+`Domain`, counted — aggregated inline for the Dashboard, not stored on `Summary`; X =
+`Domain`, Y = occurrence count.
+
+Both charts rendered via Chart.js to an off-screen/in-page `<canvas>`, exported as PNG,
+embedded as images in the Dashboard sheet via ExcelJS.
+
+**Edge cases:** zero data rows → tiles show 0, charts skipped or show "no data"; fewer
+than 10 unique alarm names → chart just shows what exists.
+
+**Verification:** confirm tile numbers match manual calculation from the sample file,
+and both charts render correctly and match the underlying data.
+
+---
+
+## Project structure (indicative, browser app)
 ```
 src/
-  index.ts          # CLI entry: parse argv, orchestrate read -> transform -> write
-  transform.ts       # extractSpecificProblem(), calculateAge(), mapAlarmRow()
-  summary.ts          # buildSummary(alarmDetailsRows) -> summary rows
-  dashboard.ts         # buildDashboardMetrics(), buildDomainDistribution(), chart rendering
-  io.ts                # readFirstSheet(path), writeWorkbook(path, {details, summary, dashboard})
-transform.test.ts       # unit tests: Specific Problem / Age extraction edge cases
-summary.test.ts          # unit tests: grouping/counting correctness
-dashboard.test.ts         # unit tests: tile calculations, domain aggregation, top-10 sort/truncation
+  transform.ts     # extractSpecificProblem(), calculateAge(), mapAlarmRow()  [Phase 1]
+  summary.ts        # buildSummary(alarmDetailsRows)                          [Phase 2]
+  dashboard.ts        # tile calculations, domain aggregation, chart rendering [Phase 3]
+  workbook.ts          # ExcelJS read/write helpers, shared across phases
+  main.ts               # UI wiring: file input -> process -> trigger download
+index.html
 ```
-
-## CLI interface
-```
-npm run build && node dist/index.js <input.xlsx> <output.xlsx>
-# or during dev:
-npm run dev -- <input.xlsx> <output.xlsx>
-```
-- Validate arg count; print usage and exit(1) if wrong.
-- Validate input file exists and ends in `.xlsx`.
-
-## Edge cases to handle
-- `Location Information` empty, `NULL`, or missing the `Specific Problem` key → empty output.
-- Extra/duplicate whitespace around `=` and `,` in `Location Information`.
-- `Last Occured(NT)` blank → `Age` blank (no crash, no negative/NaN); excluded from Average Aging.
-- Future-dated `Last Occured(NT)` → `Age` could be negative; kept as computed (no clamping).
-- Input workbook with zero data rows → all three sheets still produced; `Summary` empty,
-  `Dashboard` tiles show 0, charts skipped (or show "no data") rather than erroring.
-- Fewer than 10 unique alarm `Name`s → Top 10 chart just shows however many exist.
-- Input workbook where first sheet is empty/has no header row → clear error.
+(Bundler/framework choice — e.g. plain Vite + TS — to be settled at Phase 1 kickoff.)
 
 ## Testing
-- Unit tests for `extractSpecificProblem()`: normal case, missing key, empty string, extra spaces, value containing `=`.
-- Unit tests for `calculateAge()`: same day (0), N days ago, missing/invalid date.
-- Unit tests for `buildSummary()`: multiple rows same `Name` different `Alarm Source` (count both), same `Name` same `Alarm Source` repeated (dedupe site count, still count alarm occurrences).
-- Unit tests for Dashboard tile math and domain aggregation.
-- One manual end-to-end run against a small sample `.xlsx` to confirm all three sheets and both chart images render/open correctly in Excel.
+- Unit tests for `extractSpecificProblem()` and `calculateAge()` (Phase 1).
+- Unit tests for `buildSummary()` grouping/counting correctness (Phase 2).
+- Unit tests for dashboard tile math and domain aggregation (Phase 3).
+- Each phase additionally verified manually end-to-end in the browser against a real
+  sample file before moving on.
 
 ## Out of scope
 - Processing any sheet other than the first from the input file.
-- Any UI — CLI only.
+- Any backend/server component.
 - Config file / column-mapping customization.
-- Native/editable Excel chart objects (using static image charts instead, per decision above).
+- Native/editable Excel chart objects (see Future enhancement above).

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Alarm Report Processor</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+
+<body>
+  <main class="app">
+    <h1>Alarm Report Processor</h1>
+    <p class="subtitle">Upload the input alarm report (.xlsx) to generate the processed output file.</p>
+
+    <div id="drop-zone" class="drop-zone">
+      <p>Drag &amp; drop the input .xlsx here, or click to choose a file</p>
+      <input id="file-input" type="file" accept=".xlsx" hidden />
+    </div>
+
+    <p id="file-name" class="file-name"></p>
+
+    <button id="process-btn" type="button" disabled>Process File</button>
+
+    <div id="status" class="status" role="status"></div>
+
+    <a id="download-link" class="download-link" hidden download="alarm-report-output.xlsx">Download Output File</a>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+
+</html>
